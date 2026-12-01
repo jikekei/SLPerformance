@@ -30,6 +30,12 @@ public sealed class TransportDirectPollModule : OptimizationModuleBase
     public override string Description => "Removes 30ms NetworkPollThread sleep bursts and per-packet Action closure allocations while keeping ConnectionRequestThread async.";
 
     private static int _mainThreadId = -1;
+    private static LiteNetLib4MirrorTransport _directPollTransport;
+    private static Action<LiteNetLib4MirrorTransport> _pollingLoop;
+    private static Action<LiteNetLib4MirrorTransport, Thread> _setPollThread;
+    internal const string RestartMessage = "Transport is running. Set net_transport_direct_poll in config.yml and restart the server.";
+    internal static bool TransportRunning => LiteNetLib4MirrorCore.State != LiteNetLib4MirrorCore.States.NonInitialized &&
+                                             LiteNetLib4MirrorCore.State != LiteNetLib4MirrorCore.States.Idle;
     private static readonly AutoResetEvent ConnectionRequestSignal = new AutoResetEvent(false);
     private static Func<ConcurrentQueue<ConnectionRequest>> _getConnectionRequests;
     private static MethodInfo _processConnectionRequest;
@@ -44,6 +50,11 @@ public sealed class TransportDirectPollModule : OptimizationModuleBase
 
     protected override bool ApplyCore(PatchManager patchManager, CompatibilityGuard guard, SLPerformanceConfig config)
     {
+        if (TransportRunning)
+        {
+            return MarkIncompatible(RestartMessage);
+        }
+
         _mainThreadId = Thread.CurrentThread.ManagedThreadId;
 
         Type transportType = typeof(LiteNetLib4MirrorTransport);
@@ -51,6 +62,9 @@ public sealed class TransportDirectPollModule : OptimizationModuleBase
         Type coreType = typeof(LiteNetLib4MirrorCore);
 
         MethodInfo startThreads = AccessTools.Method(transportType, "StartThreads", Type.EmptyTypes);
+        _pollingLoop = ReflectionHelpers.CreateOpenDelegate<Action<LiteNetLib4MirrorTransport>>(
+            AccessTools.Method(transportType, "PollingLoop", Type.EmptyTypes));
+        _setPollThread = ReflectionHelpers.CreateInstanceFieldSetter<LiteNetLib4MirrorTransport, Thread>("_pollThread");
         MethodInfo lateUpdate = AccessTools.Method(transportType, "LateUpdate", Type.EmptyTypes);
         MethodInfo onPeerConnected = AccessTools.Method(serverType, "OnPeerConnected", new[] { typeof(NetPeer) });
         MethodInfo onNetworkReceive = AccessTools.Method(serverType, "OnNetworkReceive", new[] { typeof(NetPeer), typeof(NetPacketReader), typeof(byte), typeof(DeliveryMethod) });
@@ -68,7 +82,8 @@ public sealed class TransportDirectPollModule : OptimizationModuleBase
         _setLastDisconnectError = ReflectionHelpers.CreateOpenDelegate<Action<SocketError>>(AccessTools.PropertySetter(coreType, nameof(LiteNetLib4MirrorCore.LastDisconnectError)));
         _setLastDisconnectReason = ReflectionHelpers.CreateOpenDelegate<Action<DisconnectReason>>(AccessTools.PropertySetter(coreType, nameof(LiteNetLib4MirrorCore.LastDisconnectReason)));
 
-        if (startThreads == null || lateUpdate == null || onPeerConnected == null || onNetworkReceive == null ||
+        if (startThreads == null || _pollingLoop == null || _setPollThread == null ||
+            lateUpdate == null || onPeerConnected == null || onNetworkReceive == null ||
             onNetworkError == null || onPeerDisconnected == null || onConnReq == null || connReqLoop == null ||
             _getConnectionRequests == null || _processConnectionRequest == null ||
             _getPolling == null || _getEvents == null || _setEvents == null ||
@@ -97,6 +112,30 @@ public sealed class TransportDirectPollModule : OptimizationModuleBase
         return true;
     }
 
+    protected override void RevertCore(PatchManager patchManager)
+    {
+        LiteNetLib4MirrorTransport transport = _directPollTransport;
+        _directPollTransport = null;
+        if (ReferenceEquals(transport, null) || LiteNetLib4MirrorCore.State != LiteNetLib4MirrorCore.States.Server)
+        {
+            return;
+        }
+
+        // The next event drain runs after the current PollEvents call has returned, even for an RA unload.
+        // Keep the live queue: vanilla StartThreads would replace it and discard pending callbacks.
+        _getEvents(transport).Enqueue(() =>
+        {
+            if (LiteNetLib4MirrorCore.State != LiteNetLib4MirrorCore.States.Server)
+            {
+                return;
+            }
+
+            Thread thread = new Thread(() => _pollingLoop(transport)) { Name = "NetworkPollThread", IsBackground = true };
+            _setPollThread(transport, thread);
+            thread.Start();
+        });
+    }
+
     private static bool IsOnMainThread()
     {
         return Thread.CurrentThread.ManagedThreadId == _mainThreadId;
@@ -107,16 +146,23 @@ public sealed class TransportDirectPollModule : OptimizationModuleBase
         // Only bypass NetworkPollThread on dedicated/host server; keep original path for pure client.
         if (LiteNetLib4MirrorCore.State != LiteNetLib4MirrorCore.States.Server)
         {
+            _directPollTransport = null;
             return true;
         }
 
         _setEvents(__instance, new ConcurrentQueue<Action>());
+        _directPollTransport = __instance;
         SLPerformanceLog.Debug("Bypassed redundant 30ms NetworkPollThread on server; polling directly in LateUpdate.");
         return false;
     }
 
     private static bool LateUpdatePrefix(LiteNetLib4MirrorTransport __instance)
     {
+        if (!ReferenceEquals(__instance, _directPollTransport))
+        {
+            return true;
+        }
+
         if (!_getPolling())
         {
             return false;
@@ -136,7 +182,7 @@ public sealed class TransportDirectPollModule : OptimizationModuleBase
             }
 
             // Directly poll LiteNetLib thread-safe event queue on main thread
-            if (LiteNetLib4MirrorCore.State == LiteNetLib4MirrorCore.States.Server)
+            if (ReferenceEquals(__instance, _directPollTransport) && LiteNetLib4MirrorCore.State == LiteNetLib4MirrorCore.States.Server)
             {
                 NetManager host = LiteNetLib4MirrorCore.Host;
                 if (host != null)

@@ -24,6 +24,7 @@ using NorthwoodLib;
 using Org.BouncyCastle.Crypto;
 using Org.BouncyCastle.Crypto.Agreement;
 using Org.BouncyCastle.Security;
+using SLPerformance.Collections;
 using SLPerformance.Compatibility;
 using SLPerformance.Core;
 using SLPerformance.Patching;
@@ -269,7 +270,8 @@ public sealed class PlayerJoinAccelModule : OptimizationModuleBase
     private static long _ecdhPemHits;
 
     // Component 2: Async Auth Worker Queue
-    private static readonly HashSet<PlayerAuthenticationManager> InFlightAuth = new HashSet<PlayerAuthenticationManager>();
+    private static readonly HashSet<PlayerAuthenticationManager> InFlightAuth =
+        new HashSet<PlayerAuthenticationManager>(UnityObjectReferenceComparer<PlayerAuthenticationManager>.Instance);
     private static readonly ConcurrentQueue<AuthCryptoJob> PendingAuthJobs = new ConcurrentQueue<AuthCryptoJob>();
     private static readonly ConcurrentQueue<AuthCryptoJob> CompletedAuthJobs = new ConcurrentQueue<AuthCryptoJob>();
     private static int _activeAuthWorkers;
@@ -572,20 +574,24 @@ public sealed class PlayerJoinAccelModule : OptimizationModuleBase
 
     private static void OnPlayerRemoved(ReferenceHub hub)
     {
-        if (hub == null)
+        if (ReferenceEquals(hub, null))
         {
             return;
         }
 
-        if (hub.authManager != null)
+        PlayerAuthenticationManager authMgr = hub.authManager;
+        if (!ReferenceEquals(authMgr, null))
         {
-            InFlightAuth.Remove(hub.authManager);
+            InFlightAuth.Remove(authMgr);
         }
 
-        NetworkConnectionToClient conn = hub.connectionToClient;
-        if (conn != null)
+        if (hub != null)
         {
-            ActiveTracesByConnId.Remove(conn.connectionId);
+            NetworkConnectionToClient conn = hub.connectionToClient;
+            if (conn != null)
+            {
+                ActiveTracesByConnId.Remove(conn.connectionId);
+            }
         }
     }
 
@@ -1061,7 +1067,7 @@ public sealed class PlayerJoinAccelModule : OptimizationModuleBase
     private static void CompleteAuthJobOnMainThread(AuthCryptoJob job)
     {
         PlayerAuthenticationManager authMgr = job.AuthManager;
-        if (authMgr != null)
+        if (!ReferenceEquals(authMgr, null))
         {
             InFlightAuth.Remove(authMgr);
         }

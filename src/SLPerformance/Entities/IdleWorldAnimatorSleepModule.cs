@@ -5,8 +5,10 @@ using Footprinting;
 using HarmonyLib;
 using Interactables.Interobjects;
 using Interactables.Interobjects.DoorUtils;
+using MapGeneration;
 using MapGeneration.Distributors;
 using Mirror;
+using SLPerformance.Collections;
 using SLPerformance.Compatibility;
 using SLPerformance.Core;
 using SLPerformance.Patching;
@@ -62,12 +64,16 @@ public sealed class IdleWorldAnimatorSleepModule : OptimizationModuleBase
     private static Func<Scp079Generator, Animator> _getGenLeverAnim;
 
     private static readonly List<DoorWatchEntry> ActiveDoors = new List<DoorWatchEntry>(256);
-    private static readonly Dictionary<BasicDoor, int> DoorIndex = new Dictionary<BasicDoor, int>(256);
+    private static readonly Dictionary<BasicDoor, int> DoorIndex =
+        new Dictionary<BasicDoor, int>(256, UnityObjectReferenceComparer<BasicDoor>.Instance);
     private static readonly List<LockerWatchEntry> ActiveLockers = new List<LockerWatchEntry>(128);
-    private static readonly Dictionary<LockerChamber, int> LockerIndex = new Dictionary<LockerChamber, int>(128);
+    private static readonly Dictionary<LockerChamber, int> LockerIndex =
+        new Dictionary<LockerChamber, int>(128, UnityObjectReferenceComparer<LockerChamber>.Instance);
     private static readonly List<TimedAnimatorEntry> ActiveTimedAnims = new List<TimedAnimatorEntry>(64);
-    private static readonly Dictionary<Animator, int> TimedAnimIndex = new Dictionary<Animator, int>(64);
-    private static readonly HashSet<Animator> SleptAnimators = new HashSet<Animator>();
+    private static readonly Dictionary<Animator, int> TimedAnimIndex =
+        new Dictionary<Animator, int>(64, UnityObjectReferenceComparer<Animator>.Instance);
+    private static readonly HashSet<Animator> SleptAnimators =
+        new HashSet<Animator>(UnityObjectReferenceComparer<Animator>.Instance);
 
     private static float _nextCheckTime;
     private static bool _active;
@@ -143,6 +149,8 @@ public sealed class IdleWorldAnimatorSleepModule : OptimizationModuleBase
         _active = true;
         _nextCheckTime = Time.unscaledTime + 1.0f;
         StaticUnityMethods.OnUpdate += PollSettledAnimators;
+        SeedSynchronizer.OnGenerationStage -= OnMapGenStage;
+        SeedSynchronizer.OnGenerationStage += OnMapGenStage;
 
         int enrolled = EnrollExistingWorldAnimators();
         StatusDetail = $"Active (Hooks={patched}, EnrolledNow={enrolled})";
@@ -153,6 +161,7 @@ public sealed class IdleWorldAnimatorSleepModule : OptimizationModuleBase
     {
         _active = false;
         StaticUnityMethods.OnUpdate -= PollSettledAnimators;
+        SeedSynchronizer.OnGenerationStage -= OnMapGenStage;
 
         foreach (Animator anim in SleptAnimators)
         {
@@ -555,6 +564,41 @@ public sealed class IdleWorldAnimatorSleepModule : OptimizationModuleBase
         }
     }
 
+    private static void OnMapGenStage(MapGenerationPhase phase)
+    {
+        if (phase != MapGenerationPhase.RoomCoordsRegistrations)
+        {
+            return;
+        }
+
+        UnityObjectCollectionPruner.PruneDead(SleptAnimators);
+
+        for (int i = ActiveDoors.Count - 1; i >= 0; i--)
+        {
+            if (ActiveDoors[i].Door == null)
+            {
+                RemoveDoorAt(i);
+            }
+        }
+
+        for (int i = ActiveLockers.Count - 1; i >= 0; i--)
+        {
+            LockerWatchEntry e = ActiveLockers[i];
+            if (e.Chamber == null || e.Anim == null)
+            {
+                RemoveLockerAt(i);
+            }
+        }
+
+        for (int i = ActiveTimedAnims.Count - 1; i >= 0; i--)
+        {
+            if (ActiveTimedAnims[i].Anim == null)
+            {
+                RemoveTimedAnimAt(i);
+            }
+        }
+    }
+
     private static void RemoveTimedAnimAt(int idx)
     {
         int last = ActiveTimedAnims.Count - 1;
@@ -563,14 +607,14 @@ public sealed class IdleWorldAnimatorSleepModule : OptimizationModuleBase
         {
             TimedAnimatorEntry moved = ActiveTimedAnims[last];
             ActiveTimedAnims[idx] = moved;
-            if (moved.Anim != null)
+            if (!ReferenceEquals(moved.Anim, null))
             {
                 TimedAnimIndex[moved.Anim] = idx;
             }
         }
 
         ActiveTimedAnims.RemoveAt(last);
-        if (removed != null)
+        if (!ReferenceEquals(removed, null))
         {
             TimedAnimIndex.Remove(removed);
         }
@@ -584,14 +628,14 @@ public sealed class IdleWorldAnimatorSleepModule : OptimizationModuleBase
         {
             DoorWatchEntry moved = ActiveDoors[last];
             ActiveDoors[idx] = moved;
-            if (moved.Door != null)
+            if (!ReferenceEquals(moved.Door, null))
             {
                 DoorIndex[moved.Door] = idx;
             }
         }
 
         ActiveDoors.RemoveAt(last);
-        if (removed != null)
+        if (!ReferenceEquals(removed, null))
         {
             DoorIndex.Remove(removed);
         }
@@ -605,14 +649,14 @@ public sealed class IdleWorldAnimatorSleepModule : OptimizationModuleBase
         {
             LockerWatchEntry moved = ActiveLockers[last];
             ActiveLockers[idx] = moved;
-            if (moved.Chamber != null)
+            if (!ReferenceEquals(moved.Chamber, null))
             {
                 LockerIndex[moved.Chamber] = idx;
             }
         }
 
         ActiveLockers.RemoveAt(last);
-        if (removed != null)
+        if (!ReferenceEquals(removed, null))
         {
             LockerIndex.Remove(removed);
         }

@@ -11,6 +11,7 @@ using MapGeneration.StaticHelpers;
 using PlayerRoles;
 using RelativePositioning;
 using RoundRestarting;
+using SLPerformance.Collections;
 using SLPerformance.Compatibility;
 using SLPerformance.Core;
 using SLPerformance.Patching;
@@ -48,7 +49,8 @@ public sealed class RoomAndWaypointAccelModule : OptimizationModuleBase
     private static int _maxCachedCoords = 16384;
 
     // RoomLightController O(1) zero-darkened-room fast path
-    private static readonly HashSet<RoomLightController> DarkenedControllers = new HashSet<RoomLightController>();
+    private static readonly HashSet<RoomLightController> DarkenedControllers =
+        new HashSet<RoomLightController>(UnityObjectReferenceComparer<RoomLightController>.Instance);
     private static bool _darkenedTrackingActive;
 
     // WaypointBase classified compact active array (exact ascending slot order)
@@ -186,6 +188,9 @@ public sealed class RoomAndWaypointAccelModule : OptimizationModuleBase
             return MarkIncompatible("No OPT-13 targets could be patched.");
         }
 
+        SeedSynchronizer.OnGenerationStage -= OnMapGenStage;
+        SeedSynchronizer.OnGenerationStage += OnMapGenStage;
+
         StatusDetail = $"Active ({activeParts}/4 spatial & light caches, waypoints={_activeWaypointCount}, maxRoomCells={_maxCachedCoords})";
         return true;
     }
@@ -220,7 +225,7 @@ public sealed class RoomAndWaypointAccelModule : OptimizationModuleBase
 
     private static void RoomLightsDestroyPostfix(RoomLightController __instance)
     {
-        if (__instance != null)
+        if (!ReferenceEquals(__instance, null))
         {
             DarkenedControllers.Remove(__instance);
         }
@@ -247,6 +252,7 @@ public sealed class RoomAndWaypointAccelModule : OptimizationModuleBase
         if (phase == MapGenerationPhase.RoomCoordsRegistrations)
         {
             StaticSecondaryRoomCache.Clear();
+            DarkenedControllers.Clear();
         }
     }
 

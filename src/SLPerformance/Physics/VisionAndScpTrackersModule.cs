@@ -49,13 +49,12 @@ public sealed class VisionAndScpTrackersModule : OptimizationModuleBase
     private static Action<Scp173ObserversTracker, int> _set173CurrentObservers;
     private static Action<Scp173ObserversTracker, bool> _call173ServerSendRpc;
 
-    private sealed class InitialSyncState
+    private sealed class ObserverSyncState
     {
-        public bool HasSentOnce;
+        public int? LastSentCount;
     }
 
-    private static readonly ConditionalWeakTable<Scp173ObserversTracker, InitialSyncState> Scp173SyncState =
-        new ConditionalWeakTable<Scp173ObserversTracker, InitialSyncState>();
+    private static ConditionalWeakTable<Scp173ObserversTracker, ObserverSyncState> Scp173SyncState = new();
 
     public override bool IsEnabledInConfig(SLPerformanceConfig config) => config.PhysicsVisionAndScpTrackers;
 
@@ -134,6 +133,7 @@ public sealed class VisionAndScpTrackersModule : OptimizationModuleBase
     protected override void RevertCore(PatchManager patchManager)
     {
         _globalDarknessShortCircuit = false;
+        Scp173SyncState = new();
     }
 
     private static bool Scp096UpdatePrefix(Scp096TargetsTracker __instance)
@@ -206,8 +206,7 @@ public sealed class VisionAndScpTrackersModule : OptimizationModuleBase
         long t0 = MethodSampleTable.Begin();
         try
         {
-            int prevObservers = __instance.CurrentObservers;
-            int cur = prevObservers;
+            int cur = __instance.CurrentObservers;
             int sim = __instance.SimulatedStare > 0f ? 1 : 0;
             int prevSim = _get173SimulatedTargets(__instance);
             if (prevSim != sim)
@@ -234,12 +233,7 @@ public sealed class VisionAndScpTrackersModule : OptimizationModuleBase
 
             if (!__instance.Owner.isLocalPlayer)
             {
-                InitialSyncState state = Scp173SyncState.GetOrCreateValue(__instance);
-                if (!state.HasSentOnce || cur != prevObservers)
-                {
-                    state.HasSentOnce = true;
-                    _call173ServerSendRpc(__instance, true);
-                }
+                SendObserverCountIfChanged(__instance);
             }
 
             return false;
@@ -250,13 +244,18 @@ public sealed class VisionAndScpTrackersModule : OptimizationModuleBase
         }
     }
 
-    private static void Scp173ResetPostfix(Scp173ObserversTracker __instance)
+    private static void SendObserverCountIfChanged(Scp173ObserversTracker tracker)
     {
-        if (Scp173SyncState.TryGetValue(__instance, out InitialSyncState state))
+        ObserverSyncState state = Scp173SyncState.GetOrCreateValue(tracker);
+        int count = tracker.CurrentObservers;
+        if (state.LastSentCount != count)
         {
-            state.HasSentOnce = false;
+            _call173ServerSendRpc(tracker, true);
+            state.LastSentCount = count;
         }
     }
+
+    private static void Scp173ResetPostfix(Scp173ObserversTracker __instance) => Scp173SyncState.Remove(__instance);
 
     private static bool GetVisionInformationPrefix(
         ReferenceHub source,

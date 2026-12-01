@@ -138,6 +138,12 @@ public sealed class SlPerfCommand : ICommand
                     return false;
                 }
 
+                if (mod is TransportDirectPollModule && TransportDirectPollModule.TransportRunning)
+                {
+                    response = TransportDirectPollModule.RestartMessage;
+                    return false;
+                }
+
                 if (mod.State == ModuleState.Active)
                 {
                     mod.Revert(plugin.Patches);
@@ -197,7 +203,7 @@ public sealed class SlPerfCommand : ICommand
                "  slperf joinstats          - Inspect OPT-22 ECDH pool, async auth crypto offload, BanCache & recent real-player join timings\n" +
                "  slperf probes on|off      - Lazily install/remove breakdown timing & alloc probes (zero overhead when off)\n" +
                "  slperf netstats on|off    - Toggle LiteNetLib internal packet/byte counters\n" +
-               "  slperf toggle <moduleId>  - Dynamically enable or revert an optimization module at runtime\n" +
+               "  slperf toggle <moduleId>  - Enable or revert a module (transport polling requires a stopped transport)\n" +
                "  slperf verify             - Inspect runtime invariants (LayerMask, room counts, module status)\n" +
                "  slperf reset              - Reset profiler ring buffer and probe counters";
     }

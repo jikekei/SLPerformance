@@ -2,10 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using HarmonyLib;
+using MapGeneration;
 using Mirror;
 using PlayerRoles.FirstPersonControl.Thirdperson;
 using PlayerRoles.FirstPersonControl.Thirdperson.Subcontrollers;
 using PlayerRoles.FirstPersonControl.Thirdperson.Subcontrollers.Wearables;
+using SLPerformance.Collections;
 using SLPerformance.Compatibility;
 using SLPerformance.Core;
 using SLPerformance.Patching;
@@ -40,8 +42,10 @@ public sealed class HeadlessCharacterAnimatorModule : OptimizationModuleBase
 
     private static Func<CullingSubcontroller, AnimatedCharacterModel> _getCullerModel;
     private static Func<AnimatedCharacterModel, Animator> _getModelAnimator;
-    private static readonly HashSet<Animator> ParallelEnabledAnimators = new HashSet<Animator>();
-    private static readonly HashSet<MonoBehaviour> SleptSubcontrollers = new HashSet<MonoBehaviour>();
+    private static readonly HashSet<Animator> ParallelEnabledAnimators =
+        new HashSet<Animator>(UnityObjectReferenceComparer<Animator>.Instance);
+    private static readonly HashSet<MonoBehaviour> SleptSubcontrollers =
+        new HashSet<MonoBehaviour>(UnityObjectReferenceComparer<MonoBehaviour>.Instance);
     private static bool _active;
     private static bool _parallelNative;
 
@@ -141,6 +145,8 @@ public sealed class HeadlessCharacterAnimatorModule : OptimizationModuleBase
         }
 
         _active = true;
+        SeedSynchronizer.OnGenerationStage -= OnMapGenStage;
+        SeedSynchronizer.OnGenerationStage += OnMapGenStage;
 
         int migrated = 0;
         if (_parallelNative && IsHeadlessDedicated)
@@ -157,6 +163,7 @@ public sealed class HeadlessCharacterAnimatorModule : OptimizationModuleBase
     protected override void RevertCore(PatchManager patchManager)
     {
         _active = false;
+        SeedSynchronizer.OnGenerationStage -= OnMapGenStage;
         foreach (MonoBehaviour mb in SleptSubcontrollers)
         {
             if (mb != null)
@@ -180,6 +187,15 @@ public sealed class HeadlessCharacterAnimatorModule : OptimizationModuleBase
 
             ParallelEnabledAnimators.Clear();
             _parallelNative = false;
+        }
+    }
+
+    private static void OnMapGenStage(MapGenerationPhase phase)
+    {
+        if (phase == MapGenerationPhase.RoomCoordsRegistrations)
+        {
+            UnityObjectCollectionPruner.PruneDead(ParallelEnabledAnimators);
+            UnityObjectCollectionPruner.PruneDead(SleptSubcontrollers);
         }
     }
 

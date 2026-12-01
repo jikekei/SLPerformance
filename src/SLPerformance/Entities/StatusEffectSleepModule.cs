@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Reflection;
 using CustomPlayerEffects;
 using HarmonyLib;
+using MapGeneration;
 using Mirror;
+using SLPerformance.Collections;
 using SLPerformance.Compatibility;
 using SLPerformance.Core;
 using SLPerformance.Patching;
@@ -23,7 +25,8 @@ public sealed class StatusEffectSleepModule : OptimizationModuleBase
     public override string Description => "Disables MonoBehaviour.enabled on reflection-verified standard StatusEffectBase instances while Intensity == 0.";
 
     private static readonly Dictionary<Type, bool> SleepableTypes = new Dictionary<Type, bool>(64);
-    private static readonly HashSet<StatusEffectBase> SleepingEffects = new HashSet<StatusEffectBase>();
+    private static readonly HashSet<StatusEffectBase> SleepingEffects =
+        new HashSet<StatusEffectBase>(UnityObjectReferenceComparer<StatusEffectBase>.Instance);
     private static bool _active;
 
     public override bool IsEnabledInConfig(SLPerformanceConfig config) => config.EntitiesStatusEffectSleep;
@@ -88,6 +91,10 @@ public sealed class StatusEffectSleepModule : OptimizationModuleBase
         }
 
         _active = true;
+        ReferenceHub.OnPlayerRemoved -= OnPlayerRemoved;
+        ReferenceHub.OnPlayerRemoved += OnPlayerRemoved;
+        SeedSynchronizer.OnGenerationStage -= OnMapGenStage;
+        SeedSynchronizer.OnGenerationStage += OnMapGenStage;
 
         // Put already-spawned inactive sleepable effects to sleep immediately.
         int putToSleep = 0;
@@ -121,6 +128,8 @@ public sealed class StatusEffectSleepModule : OptimizationModuleBase
     protected override void RevertCore(PatchManager patchManager)
     {
         _active = false;
+        ReferenceHub.OnPlayerRemoved -= OnPlayerRemoved;
+        SeedSynchronizer.OnGenerationStage -= OnMapGenStage;
         foreach (StatusEffectBase eff in SleepingEffects)
         {
             if (eff != null)
@@ -130,6 +139,38 @@ public sealed class StatusEffectSleepModule : OptimizationModuleBase
         }
 
         SleepingEffects.Clear();
+    }
+
+    private static void OnPlayerRemoved(ReferenceHub hub)
+    {
+        if (ReferenceEquals(hub, null))
+        {
+            return;
+        }
+
+        PlayerEffectsController pec = hub.playerEffectsController;
+        StatusEffectBase[] effects = !ReferenceEquals(pec, null) ? pec.AllEffects : null;
+        if (effects == null)
+        {
+            return;
+        }
+
+        for (int i = 0; i < effects.Length; i++)
+        {
+            StatusEffectBase eff = effects[i];
+            if (!ReferenceEquals(eff, null))
+            {
+                SleepingEffects.Remove(eff);
+            }
+        }
+    }
+
+    private static void OnMapGenStage(MapGenerationPhase phase)
+    {
+        if (phase == MapGenerationPhase.RoomCoordsRegistrations)
+        {
+            UnityObjectCollectionPruner.PruneDead(SleepingEffects);
+        }
     }
 
     private static void StartPostfix(StatusEffectBase __instance)

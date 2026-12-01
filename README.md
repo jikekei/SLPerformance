@@ -42,7 +42,7 @@ SLPerformance 是面向 **SCP: Secret Laboratory（SCP:SL）专用服务器**的
 | `slperf stats` | 查看 TPS、帧时间、CPU、GC 和网络统计 |
 | `slperf roleburst` | 查看增援和批量角色切换耗时 |
 | `slperf joinstats` | 查看真人玩家加入和认证耗时 |
-| `slperf toggle <moduleId>` | 在运行时启用或停用指定模块 |
+| `slperf toggle <moduleId>` | 启用或停用指定模块。网络传输运行期间，修改 `net_transport_direct_poll` 配置并重启服务器生效 |
 
 直接运行 `slperf` 可查看完整命令列表。
 

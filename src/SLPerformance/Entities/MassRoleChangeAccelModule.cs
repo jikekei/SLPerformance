@@ -13,6 +13,7 @@ using InventorySystem.Items;
 using InventorySystem.Items.Firearms;
 using InventorySystem.Items.Pickups;
 using InventorySystem.Items.Thirdperson;
+using MapGeneration;
 using Mirror;
 using NetworkManagerUtils.Dummies;
 using PlayerRoles;
@@ -26,6 +27,7 @@ using PlayerStatsSystem;
 using Respawning;
 using Respawning.Waves;
 using RoundRestarting;
+using SLPerformance.Collections;
 using SLPerformance.Compatibility;
 using SLPerformance.Core;
 using SLPerformance.Patching;
@@ -216,9 +218,12 @@ public sealed class MassRoleChangeAccelModule : OptimizationModuleBase
     private static bool _isRetainingModelReset;
 
     // Headless model visual stripping & warm-active parking state
-    private static readonly HashSet<CharacterModel> StrippedHeadlessModels = new HashSet<CharacterModel>();
-    private static readonly HashSet<AnimatedCharacterModel> ParkedActiveModels = new HashSet<AnimatedCharacterModel>();
-    private static readonly HashSet<Transform> ParkedPoolParents = new HashSet<Transform>();
+    private static readonly HashSet<CharacterModel> StrippedHeadlessModels =
+        new HashSet<CharacterModel>(UnityObjectReferenceComparer<CharacterModel>.Instance);
+    private static readonly HashSet<AnimatedCharacterModel> ParkedActiveModels =
+        new HashSet<AnimatedCharacterModel>(UnityObjectReferenceComparer<AnimatedCharacterModel>.Instance);
+    private static readonly HashSet<Transform> ParkedPoolParents =
+        new HashSet<Transform>(UnityObjectReferenceComparer<Transform>.Instance);
     private static readonly List<Renderer> DisabledRenderers = new List<Renderer>(256);
     private static readonly List<MonoBehaviour> DisabledVisualBehaviours = new List<MonoBehaviour>(256);
     private static readonly List<Renderer> RendererScratch = new List<Renderer>(32);
@@ -595,6 +600,10 @@ public sealed class MassRoleChangeAccelModule : OptimizationModuleBase
         ResetRuntimeState();
         _active = true;
         StaticUnityMethods.OnUpdate += OnUpdateTick;
+        SeedSynchronizer.OnGenerationStage -= OnMapGenStage;
+        SeedSynchronizer.OnGenerationStage += OnMapGenStage;
+        ReferenceHub.OnPlayerRemoved -= OnPlayerRemoved;
+        ReferenceHub.OnPlayerRemoved += OnPlayerRemoved;
 
         StatusDetail =
             $"Active (PoolPrewarm={_prewarmRolePoolsEnabled}, WarmPark={okWarmPark}, ItemReserve={okCreateItem}, SetModelFast={okSetModel}, ModelReuse={okModelReuse}, AnimSetupFast={okAnimSetup}, OverrideSkip={okAnimOverrideSkip}, WearableStrip={okWearableStrip}, ChatUiStrip={okChatUi}, SendRolePackOnce={okSendRole}, WaveSyncFix={okWaveSync}, StatDummySkip={okStatDummy}, BurstProfiler={okBurstHooks}, Budget={_prewarmBudgetMs:F1}ms/fr)";
@@ -605,11 +614,137 @@ public sealed class MassRoleChangeAccelModule : OptimizationModuleBase
     {
         _active = false;
         StaticUnityMethods.OnUpdate -= OnUpdateTick;
+        SeedSynchronizer.OnGenerationStage -= OnMapGenStage;
+        ReferenceHub.OnPlayerRemoved -= OnPlayerRemoved;
         FlushRetainedModel();
         RestoreParkedActiveModels();
         RestoreStrippedHeadlessVisuals();
         DestroyItemReserveRoot();
         ResetRuntimeState();
+    }
+
+    private static void OnMapGenStage(MapGenerationPhase phase)
+    {
+        if (phase != MapGenerationPhase.RoomCoordsRegistrations)
+        {
+            return;
+        }
+
+        FlushRetainedModel();
+        UnityObjectCollectionPruner.PruneDead(StrippedHeadlessModels);
+        UnityObjectCollectionPruner.PruneDead(ParkedActiveModels);
+        UnityObjectCollectionPruner.PruneDead(ParkedPoolParents);
+        UnityObjectCollectionPruner.PruneDead(DisabledRenderers);
+        UnityObjectCollectionPruner.PruneDead(DisabledVisualBehaviours);
+
+        foreach (AnimatedCharacterModel model in ParkedActiveModels)
+        {
+            if (model != null && model.Pooled)
+            {
+                ClearDestroyedOwnerHub(model);
+            }
+        }
+
+        foreach (CharacterModel model in StrippedHeadlessModels)
+        {
+            if (model != null && model.Pooled)
+            {
+                ClearDestroyedOwnerHub(model);
+            }
+        }
+
+        _poolPlanBuilt = false;
+    }
+
+    internal static bool ClearPooledModelOwnerIfDisconnected(CharacterModel model, bool isPooled, ReferenceHub disconnectedHub)
+    {
+        if (ReferenceEquals(model, null) || !isPooled || ReferenceEquals(disconnectedHub, null))
+        {
+            return false;
+        }
+
+        if (ReferenceEquals(model.OwnerHub, disconnectedHub))
+        {
+            model.OwnerHub = null;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static void ClearDestroyedOwnerHub(CharacterModel model)
+    {
+        if (!ReferenceEquals(model, null) && !ReferenceEquals(model.OwnerHub, null) && model.OwnerHub == null)
+        {
+            model.OwnerHub = null;
+        }
+    }
+
+    private static void OnPlayerRemoved(ReferenceHub hub)
+    {
+        if (ReferenceEquals(hub, null))
+        {
+            return;
+        }
+
+        if (!ReferenceEquals(_retainedModelHub, null) && ReferenceEquals(_retainedModelHub, hub))
+        {
+            FlushRetainedModel();
+        }
+
+        foreach (AnimatedCharacterModel model in ParkedActiveModels)
+        {
+            if (!ReferenceEquals(model, null) && model != null)
+            {
+                ClearPooledModelOwnerIfDisconnected(model, model.Pooled, hub);
+            }
+        }
+
+        foreach (CharacterModel model in StrippedHeadlessModels)
+        {
+            if (!ReferenceEquals(model, null) && model != null)
+            {
+                ClearPooledModelOwnerIfDisconnected(model, model.Pooled, hub);
+            }
+        }
+    }
+
+    private static void SetModelHitboxCollidersEnabled(CharacterModel model, bool enabled)
+    {
+        if (model == null)
+        {
+            return;
+        }
+
+        HitboxIdentity[] hitboxes = model.Hitboxes;
+        if (hitboxes == null)
+        {
+            return;
+        }
+
+        for (int i = 0; i < hitboxes.Length; i++)
+        {
+            HitboxIdentity hb = hitboxes[i];
+            if (hb == null)
+            {
+                continue;
+            }
+
+            Collider[] colliders = hb.TargetColliders;
+            if (colliders == null)
+            {
+                continue;
+            }
+
+            for (int j = 0; j < colliders.Length; j++)
+            {
+                Collider col = colliders[j];
+                if (col != null && col.enabled != enabled)
+                {
+                    col.enabled = enabled;
+                }
+            }
+        }
     }
 
     private static void RestoreParkedActiveModels()
@@ -621,6 +756,7 @@ public sealed class MassRoleChangeAccelModule : OptimizationModuleBase
             model.enabled = true;
             if (model.Pooled && model.gameObject != null && model.gameObject.activeSelf)
             {
+                SetModelHitboxCollidersEnabled(model, true);
                 model.gameObject.SetActive(false);
             }
         }
@@ -1302,9 +1438,10 @@ public sealed class MassRoleChangeAccelModule : OptimizationModuleBase
                 PrepareHeadlessModelWhileInactive(animModel);
                 SetGameplaySubcontrollersEnabled(animModel, false);
                 animModel.enabled = false;
-                animModel.OwnerHub = null;
+                ClearDestroyedOwnerHub(animModel);
                 animModel.transform.SetLocalPositionAndRotation(Vector3.zero, Quaternion.identity);
                 animModel.gameObject.SetActive(true);
+                SetModelHitboxCollidersEnabled(animModel, false);
                 ParkedActiveModels.Add(animModel);
                 parkedThisFrame++;
 
@@ -1700,12 +1837,16 @@ public sealed class MassRoleChangeAccelModule : OptimizationModuleBase
 
         PrepareHeadlessModelWhileInactive(model);
         SetGameplaySubcontrollersEnabled(model, false);
+        SetModelHitboxCollidersEnabled(model, false);
         if (model.enabled)
         {
             model.enabled = false;
         }
 
-        model.OwnerHub = null;
+        // Preserve live OwnerHub (HitboxIdentity.TargetHub) on pool return just like vanilla CharacterModel.ResetObject()
+        // so post-Damage callers (JailbirdItem.ApplyDamage, HitscanHitregModuleBase.ServerSendAllIndicators, ImpactEffectsModule)
+        // never see a null TargetHub when the fatal blow returns the victim's model to the pool mid-hit!
+        ClearDestroyedOwnerHub(model);
         Transform tr = model.transform;
         if (tr.parent != poolParent)
         {
@@ -2546,8 +2687,27 @@ public sealed class MassRoleChangeAccelModule : OptimizationModuleBase
         if (_active) _inInitRoleDepth++;
     }
 
-    private static Exception InitNewRoleTimingFinalizer(long __state, Exception __exception)
+    private static Exception InitNewRoleTimingFinalizer(
+        PlayerRoleManager __instance,
+        RoleTypeId targetId,
+        RoleChangeReason reason,
+        long __state,
+        Exception __exception)
     {
+        if (__exception != null)
+        {
+            try
+            {
+                bool mgrNull = ReferenceEquals(__instance, null);
+                bool mgrAlive = __instance != null;
+                SLPerformanceLog.Warn(
+                    $"[OPT-21] Exception in PlayerRoleManager.InitializeNewRole(target={targetId}, reason={reason}, mgrNull={mgrNull}, mgrAlive={mgrAlive}): {__exception.GetType().Name}: {__exception.Message}");
+            }
+            catch
+            {
+            }
+        }
+
         if (_retainedModel != null)
         {
             FlushRetainedModel();

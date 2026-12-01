@@ -1,10 +1,13 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
 using System.Reflection;
+using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using System.Threading;
 using AdminToys;
@@ -33,9 +36,13 @@ using PlayerRoles.Voice;
 using PlayerStatsSystem;
 using RelativePositioning;
 using SLPerformance.Collections;
+using SLPerformance.Compatibility;
 using SLPerformance.Core;
+using SLPerformance.Diagnostics;
 using SLPerformance.Entities;
 using SLPerformance.Network;
+using SLPerformance.Patching;
+using SLPerformance.Physics;
 using SLPerformance.Profiler;
 using SLPerformance.Serialization;
 using SLPerformance.Threading;
@@ -84,6 +91,12 @@ internal static class Program
         RunTest("13. Profiler Breakdown Probes Resolution & Alloc Accounting", TestProfilerProbeTargetsAndAccounting);
         RunTest("14. OPT-21 Mass Role-Change Accessors & WaveUpdateMessage Factory", TestOpt21MassRoleChangeAccessors);
         RunTest("15. OPT-22 Player Join & Async Auth Accessors, Crypto Parity & BanCache", TestOpt22PlayerJoinAccel);
+        RunTest("16. Collections UnityObjectReferenceComparer Poisoned-Equals & Destroyed-Key Cleanup", TestUnityObjectReferenceComparer);
+        RunTest("17. OPT-21 WarmPark OwnerHub Post-Death Preservation & Disconnect Cleanup", TestOpt21WarmParkOwnerHubLifecycle);
+        RunTest("18. Disabled master switch rejects diagnostic commands", TestDisabledCommands);
+        RunTest("19. OPT-04 transport startup guard and unload handoff", TestTransportHandoff);
+        RunTest("20. OPT-08 observer disconnect and pooled tracker reset", TestObserverBroadcast);
+        RunTest("21. OPT-20 room light wake conflict preserves both vanilla methods", TestRoomLightConflict);
     }
 
     private static Assembly ResolveGameAssemblies(AssemblyLoadContext alc, AssemblyName name)
@@ -245,6 +258,8 @@ internal static class Program
         CheckMethod(typeof(LiteNetLib4MirrorTransport), "LateUpdate", Type.EmptyTypes);
         CheckMethod(typeof(LiteNetLib4MirrorTransport), "ProcessConnectionRequest", new[] { typeof(ConnectionRequest) });
         CheckField(typeof(LiteNetLib4MirrorTransport), "Polling");
+        CheckMethod(typeof(LiteNetLib4MirrorTransport), "PollingLoop", Type.EmptyTypes);
+        CheckField(typeof(LiteNetLib4MirrorTransport), "_pollThread");
         CheckField(typeof(LiteNetLib4MirrorTransport), "Events");
         CheckMethod(typeof(LiteNetLib4MirrorServer), "OnPeerConnected", new[] { typeof(NetPeer) });
         CheckMethod(typeof(LiteNetLib4MirrorServer), "OnNetworkReceive", new[] { typeof(NetPeer), typeof(NetPacketReader), typeof(byte), typeof(DeliveryMethod) });
@@ -1169,5 +1184,377 @@ internal static class Program
         {
             try { Directory.Delete(tmpDir, recursive: true); } catch { }
         }
+    }
+
+    private sealed class PoisonedStatusEffectSim : IEquatable<PoisonedStatusEffectSim>
+    {
+        public int SharedGameObjectHash { get; }
+        public bool IsDestroyed { get; set; }
+
+        public PoisonedStatusEffectSim(int sharedGameObjectHash)
+        {
+            SharedGameObjectHash = sharedGameObjectHash;
+        }
+
+        public bool Equals(PoisonedStatusEffectSim other)
+        {
+            if (IsDestroyed || (other != null && other.IsDestroyed))
+            {
+                throw new NullReferenceException("Simulated destroyed Unity Component.get_gameObject access.");
+            }
+
+            return other != null && other.SharedGameObjectHash == SharedGameObjectHash;
+        }
+
+        public override bool Equals(object obj) => obj is PoisonedStatusEffectSim other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            if (IsDestroyed)
+            {
+                throw new NullReferenceException("Simulated destroyed Unity Component.get_gameObject access.");
+            }
+
+            return SharedGameObjectHash;
+        }
+    }
+
+    private static void TestUnityObjectReferenceComparer()
+    {
+        // 1. Reproduce the StatusEffectBase bug under default EqualityComparer<T>
+        var defaultSet = new HashSet<PoisonedStatusEffectSim>();
+        var first = new PoisonedStatusEffectSim(12345);
+        var secondOnSameGo = new PoisonedStatusEffectSim(12345);
+        Assert(defaultSet.Add(first), "First item should be added to default HashSet");
+        Assert(!defaultSet.Add(secondOnSameGo), "Default HashSet collapses distinct effects sharing one GameObject");
+
+        first.IsDestroyed = true;
+        bool defaultThrew = false;
+        try
+        {
+            defaultSet.Add(new PoisonedStatusEffectSim(12345));
+        }
+        catch (NullReferenceException)
+        {
+            defaultThrew = true;
+        }
+        Assert(defaultThrew, "Expected default HashSet to throw NullReferenceException on destroyed entry collision");
+
+        // 2. Verify UnityObjectReferenceComparer<T> keeps all 40 distinct components on the same GameObject,
+        //    never touches Poisoned Equals/GetHashCode, and removes destroyed entries by reference identity.
+        var safeSet = new HashSet<PoisonedStatusEffectSim>(UnityObjectReferenceComparer<PoisonedStatusEffectSim>.Instance);
+        var items = new PoisonedStatusEffectSim[40];
+        for (int i = 0; i < items.Length; i++)
+        {
+            items[i] = new PoisonedStatusEffectSim(12345);
+            Assert(safeSet.Add(items[i]), $"Reference comparer should retain distinct instance {i}");
+        }
+        Assert(safeSet.Count == 40, $"Expected 40 distinct items on shared GameObject, got {safeSet.Count}");
+
+        for (int i = 0; i < items.Length; i++)
+        {
+            items[i].IsDestroyed = true;
+        }
+
+        var fresh = new PoisonedStatusEffectSim(12345);
+        Assert(safeSet.Add(fresh), "Adding fresh item alongside destroyed entries must not throw");
+        Assert(safeSet.Count == 41, $"Expected 41 items, got {safeSet.Count}");
+
+        for (int i = 0; i < items.Length; i++)
+        {
+            Assert(safeSet.Remove(items[i]), $"Failed to remove destroyed instance {i} by reference identity");
+        }
+        Assert(safeSet.Count == 1 && safeSet.Contains(fresh), "Expected only the fresh item to remain after pruning");
+
+        // 3. Verify Dictionary swap-remove cleanup with ReferenceEquals(obj, null) on destroyed keys
+        var dict = new Dictionary<PoisonedStatusEffectSim, int>(UnityObjectReferenceComparer<PoisonedStatusEffectSim>.Instance);
+        var keys = new List<PoisonedStatusEffectSim>(16);
+        for (int i = 0; i < 16; i++)
+        {
+            var key = new PoisonedStatusEffectSim(777);
+            dict[key] = i;
+            keys.Add(key);
+        }
+
+        for (int i = 0; i < keys.Count; i++)
+        {
+            keys[i].IsDestroyed = true;
+        }
+
+        for (int i = keys.Count - 1; i >= 0; i--)
+        {
+            PoisonedStatusEffectSim removed = keys[i];
+            int last = keys.Count - 1;
+            if (i != last)
+            {
+                PoisonedStatusEffectSim moved = keys[last];
+                keys[i] = moved;
+                if (!ReferenceEquals(moved, null))
+                {
+                    dict[moved] = i;
+                }
+            }
+
+            keys.RemoveAt(last);
+            if (!ReferenceEquals(removed, null))
+            {
+                Assert(dict.Remove(removed), $"Dictionary should remove destroyed key at index {i}");
+            }
+        }
+
+        Assert(dict.Count == 0 && keys.Count == 0, $"Expected empty dict and key list after cleanup, got dict={dict.Count}, keys={keys.Count}");
+    }
+
+    private static List<MethodBase> ReadDirectCalledMethods(MethodInfo method)
+    {
+        Assert(method != null, "Target MethodInfo cannot be null");
+        byte[] il = method.GetMethodBody()?.GetILAsByteArray();
+        Assert(il != null && il.Length > 0, $"Method {method.Name} has no IL body");
+
+        var singleByte = new Dictionary<byte, OpCode>();
+        var twoByte = new Dictionary<byte, OpCode>();
+        foreach (FieldInfo f in typeof(OpCodes).GetFields(BindingFlags.Public | BindingFlags.Static))
+        {
+            if (f.GetValue(null) is OpCode op)
+            {
+                ushort v = (ushort)op.Value;
+                if (v < 0x100)
+                {
+                    singleByte[(byte)v] = op;
+                }
+                else if ((v & 0xFF00) == 0xFE00)
+                {
+                    twoByte[(byte)(v & 0xFF)] = op;
+                }
+            }
+        }
+
+        var called = new List<MethodBase>();
+        int i = 0;
+        while (i < il.Length)
+        {
+            byte b = il[i++];
+            OpCode op = default;
+            if (b == 0xFE)
+            {
+                bool foundTwo = i < il.Length && twoByte.TryGetValue(il[i], out op);
+                Assert(foundTwo, $"Unknown two-byte opcode 0xFE 0x{il[i]:X2}");
+                i++;
+            }
+            else
+            {
+                bool foundOne = singleByte.TryGetValue(b, out op);
+                Assert(foundOne, $"Unknown opcode 0x{b:X2}");
+            }
+
+            if (op == OpCodes.Call || op == OpCodes.Callvirt)
+            {
+                int token = BitConverter.ToInt32(il, i);
+                called.Add(method.Module.ResolveMethod(token));
+            }
+
+            switch (op.OperandType)
+            {
+                case OperandType.InlineNone:
+                    break;
+                case OperandType.ShortInlineBrTarget:
+                case OperandType.ShortInlineI:
+                case OperandType.ShortInlineVar:
+                    i += 1;
+                    break;
+                case OperandType.InlineVar:
+                    i += 2;
+                    break;
+                case OperandType.InlineI:
+                case OperandType.InlineBrTarget:
+                case OperandType.InlineField:
+                case OperandType.InlineMethod:
+                case OperandType.InlineSig:
+                case OperandType.InlineString:
+                case OperandType.InlineTok:
+                case OperandType.InlineType:
+                case OperandType.ShortInlineR:
+                    i += 4;
+                    break;
+                case OperandType.InlineI8:
+                case OperandType.InlineR:
+                    i += 8;
+                    break;
+                case OperandType.InlineSwitch:
+                    int count = BitConverter.ToInt32(il, i);
+                    i += 4 + (count * 4);
+                    break;
+                default:
+                    throw new NotSupportedException($"Unsupported operand type: {op.OperandType}");
+            }
+        }
+
+        return called;
+    }
+
+    private static void TestDisabledCommands()
+    {
+        var plugin = new SLPerformancePlugin { Config = new SLPerformanceConfig { Enabled = false } };
+        plugin.Enable();
+        var command = new SlPerfCommand();
+        foreach (var arguments in new[] { new[] { "status" }, new[] { "probes", "on" }, new[] { "toggle", "net.transport_direct_poll" } })
+        {
+            Assert(!command.Execute(arguments, null, out string response) && response.Contains("not currently enabled"),
+                $"Disabled plugin accepted {string.Join(" ", arguments)}");
+        }
+        Assert(!ProfilerProbeHooks.IsInstalled, "Disabled plugin installed profiler hooks");
+    }
+
+    private static void TestTransportHandoff()
+    {
+        var module = new TransportDirectPollModule();
+        var transport = (LiteNetLib4MirrorTransport)RuntimeHelpers.GetUninitializedObject(typeof(LiteNetLib4MirrorTransport));
+        var type = typeof(TransportDirectPollModule);
+        var setState = AccessTools.PropertySetter(typeof(LiteNetLib4MirrorCore), "State").CreateDelegate<Action<LiteNetLib4MirrorCore.States>>();
+        var previousState = LiteNetLib4MirrorCore.State;
+        var getEvents = ReflectionHelpers.CreateInstanceFieldGetter<LiteNetLib4MirrorTransport, ConcurrentQueue<Action>>("Events");
+        var getThread = ReflectionHelpers.CreateInstanceFieldGetter<LiteNetLib4MirrorTransport, Thread>("_pollThread");
+        int polls = 0;
+        Action<LiteNetLib4MirrorTransport> poll = _ => Interlocked.Increment(ref polls);
+        var loopField = AccessTools.Field(type, "_pollingLoop");
+        var previousLoop = loopField.GetValue(null);
+        var start = AccessTools.Method(typeof(LiteNetLib4MirrorTransport), "StartThreads");
+        var manager = new PatchManager("slperformance.tests.transport");
+        var plugin = new SLPerformancePlugin();
+        var registry = new ModuleRegistry();
+        registry.Register(module);
+        AccessTools.PropertySetter(typeof(SLPerformancePlugin), "Registry").Invoke(plugin, new object[] { registry });
+        var setPlugin = AccessTools.PropertySetter(typeof(SLPerformancePlugin), "Instance").CreateDelegate<Action<SLPerformancePlugin>>();
+        var previousPlugin = SLPerformancePlugin.Instance;
+        try
+        {
+            setPlugin(plugin);
+            setState(LiteNetLib4MirrorCore.States.Idle);
+            var config = new SLPerformanceConfig();
+            module.Apply(manager, new CompatibilityGuard(), config);
+            Assert(module.State == ModuleState.Active, module.StatusDetail);
+            loopField.SetValue(null, poll);
+            setState(LiteNetLib4MirrorCore.States.Server);
+            var args = new[] { "toggle", module.Id };
+            var command = new SlPerfCommand();
+            Assert(!command.Execute(args, null, out _) && module.State == ModuleState.Active, "Live toggle disabled direct polling");
+            start.Invoke(transport, null);
+            var events = getEvents(transport);
+            int callbacks = 0;
+            events.Enqueue(() => callbacks++);
+            module.Revert(manager);
+            Assert(getThread(transport) == null && events.Count == 2, "Handoff replaced the event queue or started a concurrent poller");
+            while (events.TryDequeue(out Action action)) action();
+            Assert(getThread(transport).Join(2000) && polls == 1 && callbacks == 1, "Queued callbacks or the replacement poller were lost");
+            Assert(!command.Execute(args, null, out _) && module.State == ModuleState.Disabled, "Live toggle enabled a second poller");
+            module.Apply(manager, null, config);
+            Assert(module.State == ModuleState.SkippedIncompatible && manager.GetPatchCount(module.Id) == 0,
+                "A plugin loaded on a live server must leave its existing poller alone");
+        }
+        finally
+        {
+            setState(LiteNetLib4MirrorCore.States.Idle);
+            module.Revert(manager);
+            loopField.SetValue(null, previousLoop);
+            setPlugin(previousPlugin);
+            setState(previousState);
+        }
+    }
+
+    private static void TestObserverBroadcast()
+    {
+        var tracker = (Scp173ObserversTracker)RuntimeHelpers.GetUninitializedObject(typeof(Scp173ObserversTracker));
+        var type = typeof(VisionAndScpTrackersModule);
+        var send = AccessTools.Method(type, "SendObserverCountIfChanged").CreateDelegate<Action<Scp173ObserversTracker>>();
+        var reset = AccessTools.Method(type, "Scp173ResetPostfix").CreateDelegate<Action<Scp173ObserversTracker>>();
+        var setCount = AccessTools.PropertySetter(typeof(Scp173ObserversTracker), "CurrentObservers").CreateDelegate<Action<Scp173ObserversTracker, int>>();
+        var field = AccessTools.Field(type, "_call173ServerSendRpc");
+        var original = field.GetValue(null);
+        var sent = new List<int>();
+        Action<Scp173ObserversTracker, bool> rpc = (t, _) => sent.Add(t.CurrentObservers);
+        field.SetValue(null, rpc);
+        try
+        {
+            setCount(tracker, 1);
+            send(tracker);
+            setCount(tracker, 0); // CheckRemovedPlayer changes the count between updates.
+            send(tracker);
+            send(tracker);
+            reset(tracker);
+            send(tracker);
+            Assert(sent.SequenceEqual(new[] { 1, 0, 0 }), "Expected disconnect, deduplication and initial sync after pool reuse");
+        }
+        finally
+        {
+            field.SetValue(null, original);
+        }
+    }
+
+    private static void RoomLightTestPrefix() { }
+
+    private static void TestRoomLightConflict()
+    {
+        var module = new HeadlessWorldSleepModule();
+        var manager = new PatchManager("slperformance.tests.lights");
+        var external = new Harmony("slperformance.tests.external.light");
+        var flicker = AccessTools.Method(typeof(RoomLightController), nameof(RoomLightController.ServerFlickerLights));
+        var prefix = AccessTools.Method(typeof(Program), nameof(RoomLightTestPrefix));
+        try
+        {
+            external.Patch(flicker, prefix: new HarmonyMethod(prefix));
+            Assert(!module.TryPatchRoomLights(manager, new CompatibilityGuard(), new SLPerformanceConfig()),
+                "A conflicting wake hook should disable room light sleep");
+            Assert(manager.GetPatchCount(module.Id) == 0, "Partial room light hooks remained after conflict");
+        }
+        finally
+        {
+            manager.UnpatchModule(module.Id);
+            external.Unpatch(flicker, prefix);
+        }
+    }
+
+    private static void TestOpt21WarmParkOwnerHubLifecycle()
+    {
+        // 1. Verify ParkHumanModelActive and StepWarmParkExistingModels never directly clear CharacterModel.OwnerHub
+        //    (which JailbirdItem.ApplyDamage / HitscanHitregModuleBase / ImpactEffectsModule read after lethal hits),
+        //    and disable HitboxIdentity colliders cleanly while parked.
+        MethodInfo setOwnerHub = AccessTools.PropertySetter(typeof(CharacterModel), nameof(CharacterModel.OwnerHub));
+        Assert(setOwnerHub != null, "CharacterModel.set_OwnerHub not found");
+
+        MethodInfo clearDestroyed = AccessTools.Method(typeof(MassRoleChangeAccelModule), "ClearDestroyedOwnerHub");
+        MethodInfo setHitboxes = AccessTools.Method(typeof(MassRoleChangeAccelModule), "SetModelHitboxCollidersEnabled");
+        Assert(clearDestroyed != null && setHitboxes != null, "Expected WarmPark lifecycle helpers on MassRoleChangeAccelModule");
+
+        foreach (string methodName in new[] { "ParkHumanModelActive", "StepWarmParkExistingModels" })
+        {
+            MethodInfo m = AccessTools.Method(typeof(MassRoleChangeAccelModule), methodName);
+            Assert(m != null, $"Method MassRoleChangeAccelModule.{methodName} not found");
+
+            List<MethodBase> calls = ReadDirectCalledMethods(m);
+            Assert(!calls.Any(c => Equals(c, setOwnerHub)),
+                $"{methodName} must not directly call CharacterModel.set_OwnerHub (breaks post-death TargetHub)");
+            Assert(calls.Any(c => Equals(c, clearDestroyed)),
+                $"{methodName} must guard against destroyed OwnerHub via ClearDestroyedOwnerHub");
+            Assert(calls.Any(c => Equals(c, setHitboxes)),
+                $"{methodName} must disable HitboxIdentity colliders via SetModelHitboxCollidersEnabled while parked");
+        }
+
+        // 2. Verify ClearPooledModelOwnerIfDisconnected only clears OwnerHub when pooled AND matching disconnected hub
+        var model = (AnimatedCharacterModel)RuntimeHelpers.GetUninitializedObject(typeof(AnimatedCharacterModel));
+        var hubVictim = (ReferenceHub)RuntimeHelpers.GetUninitializedObject(typeof(ReferenceHub));
+        var hubOther = (ReferenceHub)RuntimeHelpers.GetUninitializedObject(typeof(ReferenceHub));
+        model.OwnerHub = hubVictim;
+
+        Assert(!MassRoleChangeAccelModule.ClearPooledModelOwnerIfDisconnected(model, isPooled: false, hubVictim),
+            "Active unpooled model should not be cleared by pooled disconnect cleanup");
+        Assert(ReferenceEquals(model.OwnerHub, hubVictim), "Active model OwnerHub should remain intact");
+
+        Assert(!MassRoleChangeAccelModule.ClearPooledModelOwnerIfDisconnected(model, isPooled: true, hubOther),
+            "Other player's disconnect must not clear victim's pooled model OwnerHub");
+        Assert(ReferenceEquals(model.OwnerHub, hubVictim), "Victim OwnerHub must remain intact when another player leaves");
+
+        Assert(MassRoleChangeAccelModule.ClearPooledModelOwnerIfDisconnected(model, isPooled: true, hubVictim),
+            "Pooled model belonging to disconnecting player must have OwnerHub cleared");
+        Assert(ReferenceEquals(model.OwnerHub, null), "Pooled model OwnerHub should be null after matching disconnect");
     }
 }

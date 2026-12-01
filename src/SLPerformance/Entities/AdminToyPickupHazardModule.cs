@@ -9,10 +9,12 @@ using InventorySystem.Items.Pickups;
 using LabApi.Events.Arguments.PlayerEvents;
 using LabApi.Events.Handlers;
 using LabApi.Features.Wrappers;
+using MapGeneration;
 using Mirror;
 using NorthwoodLib.Pools;
 using PlayerRoles;
 using PlayerRoles.FirstPersonControl;
+using SLPerformance.Collections;
 using SLPerformance.Compatibility;
 using SLPerformance.Core;
 using SLPerformance.Patching;
@@ -37,7 +39,8 @@ public sealed class AdminToyPickupHazardModule : OptimizationModuleBase
 
     // 1. AdminToyBase sleep
     private static readonly Dictionary<Type, bool> SleepableToyTypes = new Dictionary<Type, bool>(16);
-    private static readonly HashSet<AdminToyBase> SleepingToys = new HashSet<AdminToyBase>();
+    private static readonly HashSet<AdminToyBase> SleepingToys =
+        new HashSet<AdminToyBase>(UnityObjectReferenceComparer<AdminToyBase>.Instance);
     private static bool _adminToySleepActive;
 
     // 2. Centralized PickupStandardPhysics updater
@@ -164,12 +167,16 @@ public sealed class AdminToyPickupHazardModule : OptimizationModuleBase
             return MarkIncompatible("No OPT-14 targets could be patched.");
         }
 
+        SeedSynchronizer.OnGenerationStage -= OnMapGenStage;
+        SeedSynchronizer.OnGenerationStage += OnMapGenStage;
+
         StatusDetail = $"Active ({activeParts}/4 entity/hazard optimizations)";
         return true;
     }
 
     protected override void RevertCore(PatchManager patchManager)
     {
+        SeedSynchronizer.OnGenerationStage -= OnMapGenStage;
         _adminToySleepActive = false;
         foreach (AdminToyBase toy in SleepingToys)
         {
@@ -200,6 +207,14 @@ public sealed class AdminToyPickupHazardModule : OptimizationModuleBase
 
             ActivePickups.Clear();
             PickupIndices.Clear();
+        }
+    }
+
+    private static void OnMapGenStage(MapGenerationPhase phase)
+    {
+        if (phase == MapGenerationPhase.RoomCoordsRegistrations)
+        {
+            UnityObjectCollectionPruner.PruneDead(SleepingToys);
         }
     }
 

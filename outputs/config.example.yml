@@ -3,7 +3,7 @@
 # Deployment:
 #   1. Place SLPerformance.dll in your LabAPI plugins/ folder (e.g., global/ or <port>/).
 #   2. Ensure 0Harmony.dll (2.4.2+) is present in your LabAPI dependencies/ folder.
-#   3. Every optimization module can be toggled independently here or live via `slperf toggle <moduleId>`.
+#   3. Configure modules independently here. Use `slperf toggle <moduleId>` for live changes.
 
 # Master switch for SLPerformance.
 enabled: true
@@ -34,6 +34,7 @@ net_fpc_distributor_fast: true
 net_mirror_dirty_broadcast: true
 
 # OPT-04: Direct main-thread LateUpdate Host.PollEvents() (removes 30ms NetworkPollThread jitter & per-packet closures).
+# Change this setting before transport startup. Restart a running server to apply a change.
 net_transport_direct_poll: true
 
 # OPT-05: VoiceTransceiver lazy EventArgs and single-pack per distinct output VoiceChatChannel.

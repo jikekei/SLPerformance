@@ -8,9 +8,11 @@ using InventorySystem.Items.Firearms.Ammo;
 using InventorySystem.Items.Keycards;
 using InventorySystem.Items.ThrowableProjectiles;
 using InventorySystem.Items.Usables.Scp1576;
+using MapGeneration;
 using MapGeneration.Decoration;
 using Mirror;
 using PlayerRoles.PlayableScps.Scp079.Cameras;
+using SLPerformance.Collections;
 using SLPerformance.Compatibility;
 using SLPerformance.Core;
 using SLPerformance.Patching;
@@ -41,7 +43,8 @@ public sealed class HeadlessWorldSleepModule : OptimizationModuleBase
     private static Func<TimedGrenadePickup, bool> _getReplaceNextFrame;
     private static Func<EnvironmentalAlarm, AutoMoveAndRotate> _getAlarmRotator;
 
-    private static readonly HashSet<MonoBehaviour> SleptBehaviours = new HashSet<MonoBehaviour>();
+    private static readonly HashSet<MonoBehaviour> SleptBehaviours =
+        new HashSet<MonoBehaviour>(UnityObjectReferenceComparer<MonoBehaviour>.Instance);
     private static bool _active;
 
     public override bool IsEnabledInConfig(SLPerformanceConfig config) => config.EntitiesHeadlessWorldSleep;
@@ -55,13 +58,9 @@ public sealed class HeadlessWorldSleepModule : OptimizationModuleBase
         int patched = 0;
 
         // 1. RoomLightController (105x)
-        MethodInfo lightUpdate = AccessTools.Method(typeof(RoomLightController), "Update", Type.EmptyTypes);
-        MethodInfo lightFlicker = AccessTools.Method(typeof(RoomLightController), nameof(RoomLightController.ServerFlickerLights), new[] { typeof(float) });
-        if (_getFlickerDuration != null && lightUpdate != null && lightFlicker != null)
+        if (_getFlickerDuration != null && TryPatchRoomLights(patchManager, guard, config))
         {
-            bool ok1 = patchManager.PatchPrefix(Id, lightUpdate, AccessTools.Method(typeof(HeadlessWorldSleepModule), nameof(RoomLightUpdatePrefix)), guard, config);
-            bool ok2 = patchManager.PatchPrefix(Id, lightFlicker, AccessTools.Method(typeof(HeadlessWorldSleepModule), nameof(RoomLightFlickerPrefix)), guard, config);
-            if (ok1 && ok2) patched++;
+            patched++;
         }
 
         // 2. TimedGrenadePickup (26x)
@@ -143,13 +142,35 @@ public sealed class HeadlessWorldSleepModule : OptimizationModuleBase
         }
 
         _active = true;
+        SeedSynchronizer.OnGenerationStage -= OnMapGenStage;
+        SeedSynchronizer.OnGenerationStage += OnMapGenStage;
         StatusDetail = $"Active ({patched}/11 idle world & headless visual optimizations)";
         return true;
+    }
+
+    internal bool TryPatchRoomLights(PatchManager patchManager, CompatibilityGuard guard, SLPerformanceConfig config)
+    {
+        MethodInfo update = AccessTools.Method(typeof(RoomLightController), "Update", Type.EmptyTypes);
+        MethodInfo flicker = AccessTools.Method(typeof(RoomLightController), nameof(RoomLightController.ServerFlickerLights), new[] { typeof(float) });
+        if (update == null || flicker == null)
+        {
+            return false;
+        }
+
+        if (config.AutoSkipOnHarmonyConflict && guard.HasExternalConflict(flicker, patchManager.HarmonyId, out string owners))
+        {
+            SLPerformanceLog.Warn($"Room light sleep skipped: ServerFlickerLights is patched by {owners}.");
+            return false;
+        }
+
+        return patchManager.PatchPrefix(Id, update, AccessTools.Method(typeof(HeadlessWorldSleepModule), nameof(RoomLightUpdatePrefix)), guard, config) &&
+               patchManager.PatchPrefix(Id, flicker, AccessTools.Method(typeof(HeadlessWorldSleepModule), nameof(RoomLightFlickerPrefix)), guard, config, checkConflict: false);
     }
 
     protected override void RevertCore(PatchManager patchManager)
     {
         _active = false;
+        SeedSynchronizer.OnGenerationStage -= OnMapGenStage;
         foreach (MonoBehaviour mb in SleptBehaviours)
         {
             if (mb != null)
@@ -159,6 +180,14 @@ public sealed class HeadlessWorldSleepModule : OptimizationModuleBase
         }
 
         SleptBehaviours.Clear();
+    }
+
+    private static void OnMapGenStage(MapGenerationPhase phase)
+    {
+        if (phase == MapGenerationPhase.RoomCoordsRegistrations)
+        {
+            UnityObjectCollectionPruner.PruneDead(SleptBehaviours);
+        }
     }
 
     private static void Sleep(MonoBehaviour mb)
